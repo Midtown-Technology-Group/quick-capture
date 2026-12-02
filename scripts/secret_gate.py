@@ -278,10 +278,13 @@ def git(*args):
     env = dict(
         command_environment(),
         GIT_NO_REPLACE_OBJECTS="1",
+        GIT_NO_LAZY_FETCH="1",
         GIT_GRAFT_FILE=os.devnull,
         GIT_TERMINAL_PROMPT="0",
         GCM_INTERACTIVE="Never",
     )
+    if args[0] != "ls-remote":
+        env["GIT_ALLOW_PROTOCOL"] = ""
     result = subprocess.run(
         [tool, *args], check=False, env=env, capture_output=True, text=True, timeout=90
     )
@@ -389,11 +392,23 @@ def push_range(line):
     return head if set(old) == {"0"} else f"{commit(old)}..{head}"
 
 
-def scan(revisions, executable):
+def scan(revisions, scanner):
     """Scan the selected Git history offline without repository suppressions."""
+    git_tool = executable("git")
+    if not git_tool:
+        raise GateError(21, "UNAVAILABLE: approved Git is required.")
+    git_directory = Path(git_tool).parent
+    child_git = shutil.which(str(git_directory / "git"))
+    if not child_git or Path(child_git).resolve() != Path(git_tool):
+        raise GateError(21, "UNAVAILABLE: cannot bind scanner to approved Git.")
+    match = re.fullmatch(r"git version (\d+)\.(\d+)\..+", git("--version"))
+    if not match or tuple(map(int, match.groups())) < (2, 31):
+        raise GateError(21, "UNAVAILABLE: approved Git 2.31 or newer is required.")
     env = dict(
         command_environment(),
         GIT_NO_REPLACE_OBJECTS="1",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_ALLOW_PROTOCOL="",
         GIT_GRAFT_FILE=os.devnull,
         GIT_TERMINAL_PROMPT="0",
         GCM_INTERACTIVE="Never",
@@ -402,10 +417,12 @@ def scan(revisions, executable):
         GIT_CONFIG_VALUE_0="false",
         GIT_DIR=git("rev-parse", "--absolute-git-dir"),
         GIT_WORK_TREE=git("rev-parse", "--show-toplevel"),
+        PATH=str(git_directory),
+        NO_COLOR="1",
     )
     with tempfile.TemporaryDirectory(prefix="secret-gate-") as directory:
         version = subprocess.run(
-            [executable, "version"], check=False, env=env, cwd=directory,
+            [scanner, "version"], check=False, env=env, cwd=directory,
             capture_output=True, text=True, timeout=30,
         )
         if version.returncode or version.stdout.strip() != "8.30.1":
@@ -424,7 +441,7 @@ def scan(revisions, executable):
             # Even redacted findings may include sensitive source context.
             result = subprocess.run(
                 [
-                    executable, "git", "--config", str(config),
+                    scanner, "git", "--platform", "none", "--config", str(config),
                     "--gitleaks-ignore-path", str(ignore), "--ignore-gitleaks-allow",
                     "--redact=100", "--no-banner", "--log-level", "debug",
                     "--exit-code", "90", "--log-opts", log_args,
@@ -443,32 +460,46 @@ def scan(revisions, executable):
             # Gitleaks 8.30.1 reports a failed Git Wait at debug level and can
             # still exit zero. Keep the transcript private and require its
             # clean completion message as well as the absence of errors.
-            if (
-                b"command aborted" in result.stderr
-                or re.search(rb"\b(?:WRN|ERR|FTL|PNC)\b", result.stderr)
-                or b"no leaks found" not in result.stderr
-            ):
+            if not clean_scan_diagnostics(result.stderr):
                 raise GateError(4, "SCAN_ERROR: scanner reported an error; publication blocked.")
+
+
+def clean_scan_diagnostics(diagnostics):
+    """Classify the pinned scanner's console records without returning their text."""
+    clean = False
+    for line in diagnostics.splitlines():
+        if not line:
+            continue
+        record = re.fullmatch(rb"\d{1,2}:\d{2}(?:AM|PM) (DBG|INF|WRN|ERR|FTL|PNC) (.*)", line)
+        if not record:
+            return False
+        level, message = record.groups()
+        if level in (b"WRN", b"ERR", b"FTL", b"PNC") or (
+            level == b"DBG" and (message == b"command aborted" or message.startswith(b"command aborted "))
+        ):
+            return False
+        clean |= level == b"INF" and message == b"no leaks found"
+    return clean
 
 
 def verify_snapshot(args, head, selected):
     """Reject a changed candidate or destination after the scan completes."""
-    if not args.pre_push and head != commit("HEAD"):
-        raise GateError(
-            4,
-            "SCAN_ERROR: HEAD changed; rerun for the new candidate.",
-        )
     if not args.pre_push and not args.all_history and ".." in selected[0]:
         scanned_base = selected[0].split("..", 1)[0]
-        current_base = (
-            base_commit(args.base)
-            if args.base is not None
-            else remote_base(args.remote)
-        )
+        try:
+            current_base = (
+                base_commit(args.base)
+                if args.base is not None
+                else remote_base(args.remote)
+            )
+        except GateError as error:
+            raise GateError(4, "SCAN_ERROR: base unavailable after scanning.") from error
         if current_base != scanned_base:
             raise GateError(
                 4, "SCAN_ERROR: base changed; rerun for the new destination."
             )
+    if not args.pre_push and head != commit("HEAD"):
+        raise GateError(4, "SCAN_ERROR: HEAD changed; rerun for the new candidate.")
 
 
 def main(argv=None, stream=None):

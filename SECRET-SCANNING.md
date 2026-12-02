@@ -17,7 +17,7 @@ python3 -I scripts/test_secret_gate.py -q
 ```
 
 On native Windows, invoke the approved absolute interpreter with PowerShell:
-`& "$env:MTG_SECRET_GATE_PYTHON" -I scripts/secret_gate.py --base refs/remotes/origin/main`. Python 3.11+, Git, and
+`& "$env:MTG_SECRET_GATE_PYTHON" -I scripts/secret_gate.py --base refs/remotes/origin/main`. Python 3.11+, Git 2.31 or newer, and
 Gitleaks **8.30.1** on absolute PATH are required. Use the approved external
 tool installation. The scanner runs locally with bundled detection rules and
 requires no API credentials or quota. Default-base lookup can still use Git's
@@ -71,6 +71,12 @@ The gate checks the pinned scanner's private diagnostics for Git subprocess
 failures, even if the scanner itself exits zero.
 Inspect findings locally in an approved terminal.
 
+For an exit 1, use the logged SHA range in a private terminal with the approved
+Gitleaks installation. Run `gitleaks git --redact=100 --platform none
+--ignore-gitleaks-allow --log-opts '<range> --diff-merges=separate --text'`.
+Keep the redacted result private and use the commit, file, line and rule ID to
+locate the finding. Repository ignore rules may affect this diagnostic command.
+
 GitGuardian App/server-side checks, CI secret scans, branch protection,
 and existing approval controls remain required and unchanged. Local scanning adds
 an earlier gate; it does not replace them. Existing offline CI entry points remain
@@ -118,6 +124,9 @@ Unsupported metadata path encodings also block with BASE_ERROR (exit 20).
 Git and scanner subprocesses do not receive GitGuardian credentials or Gitleaks
 configuration variables. The scanner runs from a private temporary directory so
 Gitleaks cannot load a candidate checkout's ignore file.
+The scanner receives only the approved Git executable's directory on PATH.
+Git transport is disabled during local history reads, including lazy fetching
+from partial clones. Fetch missing objects explicitly before retrying.
 Git trace and executable proxy overrides are removed. Existing native Git
 configuration and credential helpers remain trusted prerequisites. Explicit
 global/system config selectors must resolve to approved absolute paths outside

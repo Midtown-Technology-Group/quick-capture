@@ -27,6 +27,12 @@ args = sys.argv[1:]
 assert not Path.cwd().resolve().is_relative_to(
     Path(os.environ["GIT_WORK_TREE"]).resolve()
 )
+assert not any(name in os.environ for name in (
+    "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONSTARTUP", "PYTHONINSPECT",
+    "GIT_EXEC_PATH", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_PROXY_COMMAND",
+    "GIT_TRACE2_EVENT", "GIT_TRACE2_ENV_VARS",
+))
+assert not any(name.startswith(("GITLEAKS_", "GITGUARDIAN_")) for name in os.environ)
 if args == ["version"]:
     print(os.environ.get("GATE_VERSION", "8.30.1"))
     sys.exit(0)
@@ -37,15 +43,13 @@ assert not any(
     for entry in os.get_exec_path()
 )
 assert args[0] == "git"
+assert args[args.index("--platform")+1] == "none"
+assert os.environ["GIT_NO_LAZY_FETCH"] == "1"
+assert os.environ["GIT_ALLOW_PROTOCOL"] == ""
+assert len(os.get_exec_path()) == 1
 assert "--ignore-gitleaks-allow" in args
 assert args[args.index("--exit-code")+1] == "90"
 assert Path(args[-1]).resolve() == Path.cwd().resolve()
-assert not any(name.startswith(("GITLEAKS_", "GITGUARDIAN_")) for name in os.environ)
-assert not any(name in os.environ for name in (
-    "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONSTARTUP", "PYTHONINSPECT",
-    "GIT_EXEC_PATH", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_PROXY_COMMAND",
-    "GIT_TRACE2_EVENT", "GIT_TRACE2_ENV_VARS",
-))
 assert Path(args[args.index("--config")+1]).read_text().strip() == "[extend]\\nuseDefault = true"
 assert not Path(args[args.index("--gitleaks-ignore-path")+1]).read_text()
 log_args = args[args.index("--log-opts")+1].split()
@@ -220,6 +224,37 @@ class SecretGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 4, result.stderr)
         self.assertNotIn("command aborted", result.stderr)
 
+    def test_diagnostics_match_level_and_completion_fields(self):
+        header = b"12:00PM DBG executing git in ERR/command aborted\n"
+        self.assertTrue(secret_gate.clean_scan_diagnostics(header + b"12:00PM INF no leaks found\n"))
+        self.assertFalse(secret_gate.clean_scan_diagnostics(header + b"12:00PM DBG no leaks found\n"))
+        self.assertFalse(secret_gate.clean_scan_diagnostics(
+            header + b"12:00PM ERR git error\n12:00PM INF no leaks found\n"
+        ))
+
+    def test_final_head_check_follows_base_resolution(self):
+        from argparse import Namespace
+
+        args = Namespace(pre_push=False, all_history=False, base=self.base)
+        with patch("secret_gate.base_commit", return_value=self.base) as base:
+            def read_head(ref):
+                base.assert_called_once_with(self.base)
+                self.assertEqual(ref, "HEAD")
+                return self.base
+
+            with patch("secret_gate.commit", side_effect=read_head):
+                with self.assertRaisesRegex(secret_gate.GateError, "HEAD changed"):
+                    secret_gate.verify_snapshot(args, self.head, [f"{self.base}..{self.head}"])
+
+    def test_base_missing_after_scan_is_a_scan_error(self):
+        from argparse import Namespace
+
+        args = Namespace(pre_push=False, all_history=False, base=self.base)
+        with patch("secret_gate.base_commit", side_effect=secret_gate.GateError(20, "missing")):
+            with self.assertRaises(secret_gate.GateError) as caught:
+                secret_gate.verify_snapshot(args, self.head, [f"{self.base}..{self.head}"])
+        self.assertEqual(caught.exception.code, 4)
+
     def test_missing_scanner_blocks(self):
         """Prove missing scanner blocks."""
         with (
@@ -388,13 +423,18 @@ class SecretGateTests(unittest.TestCase):
 
     def test_real_gitleaks_scans_merge_resolution_without_candidate_suppressions(self):
         """Qualify the pinned scanner against a secret introduced only by a merge."""
-        scanner = shutil.which("gitleaks")
+        self.env["PATH"] = os.environ["PATH"]
+        with contextlib.chdir(self.repo), patch.dict(os.environ, self.env, clear=True):
+            scanner = secret_gate.executable("gitleaks")
+            scanner_env = secret_gate.command_environment()
         if not scanner:
             self.skipTest("approved Gitleaks is not installed")
-        version = subprocess.check_output([scanner, "version"], text=True).strip()
+        version = subprocess.check_output(
+            [scanner, "version"], cwd=self.root, env=scanner_env, text=True
+        ).strip()
         if version != "8.30.1":
             self.skipTest("approved Gitleaks version is not installed")
-        self.env["PATH"] = os.environ["PATH"]
+        self.git("remote", "set-url", "origin", "fixture@host:repo.git")
         self.assertEqual(self.run_gate("--base", self.base).returncode, 0)
         self.git("switch", "-q", "-c", "side", self.base)
         (self.repo / "side.txt").write_text("side fixture")
