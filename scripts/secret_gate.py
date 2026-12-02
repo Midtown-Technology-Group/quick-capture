@@ -1,21 +1,25 @@
-"""Fail-closed ggshield gate for committed PR history or Git pre-push input."""
+"""Fail-closed offline Gitleaks gate for committed PR history or Git pre-push input."""
 
 import sys
 
 # This bootstrap uses only the built-in sys module before enforcing isolation.
 if __name__ == "__main__" and not sys.flags.isolated:
-    sys.stderr.write("UNAVAILABLE: run this gate with Python -I; publication blocked.\n")
+    sys.stderr.write(
+        "UNAVAILABLE: run this gate with Python -I; publication blocked.\n"
+    )
     sys.exit(21)
 
-import argparse  # noqa: E402
-import os  # noqa: E402
-import re  # noqa: E402
-import shutil  # noqa: E402
-import subprocess  # noqa: E402
-import tempfile  # noqa: E402
-from pathlib import Path  # noqa: E402
+import argparse
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+from pathlib import Path
 
 MINIMUM_PYTHON = (3, 11)
+GITDIR_PREFIX = "gitdir:"
 
 
 class GateError(Exception):
@@ -31,33 +35,80 @@ def metadata_path(path, anchor):
     """Confine metadata access, including symlinks, to its allowed Git directory."""
     try:
         anchor = anchor.resolve()
-        relative = path.resolve().relative_to(anchor)
+        path = path.absolute()
+        if any(
+            p.is_symlink() for p in (path, *path.parents) if p.is_relative_to(anchor)
+        ):
+            raise ValueError("metadata symlink")
+        resolved = path.resolve()
+        relative = resolved.relative_to(anchor)
+        if any(
+            p.is_symlink()
+            for p in (resolved, *resolved.parents)
+            if p.is_relative_to(anchor)
+        ):
+            raise ValueError("unresolved metadata symlink")
     except (ValueError, OSError, RuntimeError) as error:
-        raise GateError(20, "BASE_ERROR: Git metadata escapes its allowed directory.") from error
+        raise GateError(
+            20, "BASE_ERROR: Git metadata escapes its allowed directory."
+        ) from error
     return anchor / relative
 
 
 def metadata_text(path, anchor):
     """Read only a bounded, confined Git metadata record; never display it."""
     path = metadata_path(path, anchor)
-    with path.open("rb") as stream:
-        data = stream.read(8193)
+    try:
+        if not path.is_file():
+            raise GateError(20, "BASE_ERROR: missing or non-regular Git metadata.")
+        with open(path, "rb", opener=metadata_opener) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise GateError(20, "BASE_ERROR: non-regular Git metadata.")
+            data = stream.read(8193)
+    except (OSError, ValueError) as error:
+        raise GateError(20, "BASE_ERROR: unreadable Git metadata.") from error
     if len(data) > 8192:
         raise GateError(20, "BASE_ERROR: oversized Git metadata record.")
+    if b"\0" in data:
+        raise GateError(20, "BASE_ERROR: invalid Git metadata path.")
     try:
         return data.decode("utf-8").strip()
     except UnicodeError as error:
-        raise GateError(20, "BASE_ERROR: unsupported Git metadata path encoding.") from error
+        raise GateError(
+            20, "BASE_ERROR: unsupported Git metadata path encoding."
+        ) from error
+
+
+def metadata_opener(path, flags):
+    """Avoid blocking on a FIFO swapped in before descriptor validation."""
+    return os.open(
+        path, flags | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
 
 
 def linked_roots(common):
     """Read registered worktree pointers inside this Git metadata directory."""
     roots = set()
-    for pointer in (common / "worktrees").glob("*/gitdir"):
+    registry = metadata_path(common / "worktrees", common)
+    if not registry.exists():
+        return roots
+    if not registry.is_dir():
+        raise GateError(20, "BASE_ERROR: non-directory worktree registry.")
+    try:
+        entries = list(registry.iterdir())
+    except OSError as error:
+        raise GateError(20, "BASE_ERROR: unreadable worktree registry.") from error
+    for entry in entries:
+        entry = metadata_path(entry, common)
+        if not entry.is_dir():
+            raise GateError(20, "BASE_ERROR: non-directory worktree registration.")
+        pointer = entry / "gitdir"
         try:
             target = (pointer.parent / metadata_text(pointer, common)).resolve()
-        except (OSError, RuntimeError) as error:
-            raise GateError(20, "BASE_ERROR: invalid linked-worktree metadata.") from error
+        except (OSError, ValueError, RuntimeError) as error:
+            raise GateError(
+                20, "BASE_ERROR: invalid linked-worktree metadata."
+            ) from error
         if target.name != ".git":
             raise GateError(20, "BASE_ERROR: unsupported linked-worktree metadata.")
         roots.add(target.parent)
@@ -74,9 +125,9 @@ def checkout_roots():
     gitdir = marker
     if marker.is_file():
         text = metadata_text(marker, root)
-        if not text.startswith("gitdir:") or "\n" in text:
+        if not text.startswith(GITDIR_PREFIX) or "\n" in text:
             raise GateError(20, "BASE_ERROR: unsupported Git worktree metadata.")
-        gitdir = (root / text[len("gitdir:") :].strip()).resolve()
+        gitdir = (root / text[len(GITDIR_PREFIX) :].strip()).resolve()
     gitdir = gitdir.resolve()
     owner = next((p for p in (gitdir, *gitdir.parents) if p.name == ".git"), None)
     if owner is None:
@@ -84,22 +135,64 @@ def checkout_roots():
     common_file = metadata_path(gitdir / "commondir", owner)
     common = (
         metadata_path(gitdir / metadata_text(common_file, owner), owner)
-        if common_file.is_file()
+        if common_file.exists()
         else gitdir
     )
     if not (common / "objects").is_dir():
         raise GateError(20, "BASE_ERROR: unsupported Git metadata layout.")
-    return {root, owner.parent, common, gitdir} | linked_roots(common) | linked_roots(owner)
+    return (
+        {root, owner.parent, common, gitdir}
+        | linked_roots(common)
+        | linked_roots(owner)
+    )
+
+
+def metadata_owned(directory, roots):
+    """Recognize Git associations and exclude unsearchable tool candidates."""
+    marker = directory / ".git"
+    try:
+        try:
+            marker.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        if marker.is_dir():
+            gitdir = marker.resolve()
+        elif marker.is_file():
+            text = metadata_text(marker, directory)
+            if not text.startswith(GITDIR_PREFIX) or "\n" in text:
+                raise GateError(20, "BASE_ERROR: unsupported tool-checkout metadata.")
+            gitdir = (directory / text[len(GITDIR_PREFIX) :].strip()).resolve()
+        else:
+            return True
+        if any(gitdir.is_relative_to(root) for root in roots):
+            return True
+        common_file = gitdir / "commondir"
+        try:
+            common_file.lstat()
+        except FileNotFoundError:
+            return False
+        common = (gitdir / metadata_text(common_file, gitdir)).resolve()
+        return any(common.is_relative_to(root) for root in roots)
+    except OSError:
+        # lstat retains permission errors on Python versions whose predicates
+        # suppress them. Exclude the candidate before constructing child PATH.
+        return True
 
 
 def checkout_owned(path, roots):
     """Reject code owned by this repository or its linked worktrees."""
-    return any(path.is_relative_to(root) for root in roots)
+    return any(path.is_relative_to(root) for root in roots) or any(
+        metadata_owned(directory, roots) for directory in (path, *path.parents)
+    )
 
 
 def command_environment():
     """Bind children to the current checkout and approved import directories."""
-    env = {name: value for name, value in os.environ.items() if not name.startswith("PYTHON")}
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.startswith(("PYTHON", "GITGUARDIAN_", "GG_", "GITLEAKS_", "GIT_TRACE"))
+    }
     for name in (
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -115,6 +208,8 @@ def command_environment():
         "GIT_EXEC_PATH",
         "GIT_SSH",
         "GIT_SSH_COMMAND",
+        "GIT_PROXY_COMMAND",
+        "GIT_CURL_VERBOSE",
         "PYTHONPATH",
         "PYTHONHOME",
         "PYTHONUSERBASE",
@@ -122,20 +217,43 @@ def command_environment():
         "PYTHONINSPECT",
     ):
         env.pop(name, None)
+    for name in (
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+    ):
+        value = env.get(name)
+        if name == "GIT_ASKPASS" and value == "":
+            continue
+        if value is not None and os.path.normcase(value) != os.path.normcase(
+            os.devnull
+        ):
+            path = Path(value)
+            if not path.is_absolute() or checkout_owned(
+                path.resolve(), checkout_roots()
+            ):
+                raise GateError(
+                    20,
+                    "BASE_ERROR: Git config/askpass override requires an approved absolute path "
+                    "outside the checkout.",
+                )
+            env[name] = str(path.resolve())
     env["PYTHONSAFEPATH"] = "1"
     return env
 
 
 def executable(name):
     """Resolve approved tools outside the checkout, including on Windows."""
-    if name not in {"git", "ggshield"}:
+    if name not in {"git", "gitleaks"}:
         return None
     roots = checkout_roots()
     os.environ["NODEFAULTCURRENTDIRECTORYINEXEPATH"] = "1"
     directories = [
         str(Path(entry).resolve())
         for entry in os.get_exec_path()
-        if Path(entry).is_absolute() and not checkout_owned(Path(entry).resolve(), roots)
+        if Path(entry).is_absolute()
+        and not checkout_owned(Path(entry).resolve(), roots)
     ]
     os.environ["PATH"] = os.pathsep.join(directories)
     suffixes = [""]
@@ -178,7 +296,9 @@ def git(*args):
 def commit(ref):
     """Resolve a ref to an immutable commit before selecting history."""
     if not re.fullmatch(r"(?!-)[\w./@{}^~+=,-]+", ref):
-        raise GateError(20, "BASE_ERROR: unsupported commit reference; pass a full commit SHA.")
+        raise GateError(
+            20, "BASE_ERROR: unsupported commit reference; pass a full commit SHA."
+        )
     sha = git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
     if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha):
         raise GateError(20, "BASE_ERROR: reference did not resolve to one commit.")
@@ -190,10 +310,16 @@ def remote_base(remote):
     if not re.fullmatch(r"(?!-)[\w./@+=,-]+", remote):
         raise GateError(20, "BASE_ERROR: invalid remote name.")
     if remote not in git("remote").splitlines():
-        raise GateError(20, "BASE_ERROR: select a configured remote or an explicit --base.")
+        raise GateError(
+            20, "BASE_ERROR: select a configured remote or an explicit --base."
+        )
     for line in git("ls-remote", "--symref", "--", remote, "HEAD").splitlines():
         parts = line.split()
-        if len(parts) == 2 and parts[1] == "HEAD" and re.fullmatch(r"[0-9a-f]{40,64}", parts[0]):
+        if (
+            len(parts) == 2
+            and parts[1] == "HEAD"
+            and re.fullmatch(r"[0-9a-f]{40,64}", parts[0])
+        ):
             return commit(parts[0])
     raise GateError(
         20,
@@ -210,15 +336,28 @@ def base_commit(ref):
     return commit(ref)
 
 
+def active_grafts(common):
+    """Read confined graft metadata with the documented failure classification."""
+    grafts = metadata_path(common / "info/grafts", common)
+    try:
+        return grafts.exists() and grafts.stat().st_size
+    except OSError as error:
+        raise GateError(20, "BASE_ERROR: unreadable graft metadata.") from error
+
+
 def ranges(args, stream, head):
     """Select complete PR or pre-push commit ranges."""
-    grafts = Path(git("rev-parse", "--git-common-dir")) / "info/grafts"
-    if (grafts.exists() and grafts.stat().st_size) or os.environ.get("GIT_GRAFT_FILE"):
-        raise GateError(20, "BASE_ERROR: grafted history is unsupported; restore complete history.")
+    common = Path(git("rev-parse", "--git-common-dir"))
+    if active_grafts(common) or os.environ.get("GIT_GRAFT_FILE"):
+        raise GateError(
+            20, "BASE_ERROR: grafted history is unsupported; restore complete history."
+        )
     if git("rev-parse", "--is-shallow-repository") != "false":
-        raise GateError(20, "BASE_ERROR: shallow history; fetch --unshallow before scanning.")
+        raise GateError(
+            20, "BASE_ERROR: shallow history; fetch --unshallow before scanning."
+        )
     if not args.pre_push:
-        base = base_commit(args.base) if args.base else None
+        base = base_commit(args.base) if args.base is not None else None
         if not base and not args.all_history:
             base = remote_base(args.remote)
         return [f"{base}..{head}" if base else head]
@@ -233,7 +372,9 @@ def ranges(args, stream, head):
 def push_range(line):
     """Parse one complete Git pre-push update into its outgoing range."""
     fields = line.split()
-    if len(fields) != 4 or not all(re.fullmatch(r"[0-9a-f]{40,64}", fields[i]) for i in (1, 3)):
+    if len(fields) != 4 or not all(
+        re.fullmatch(r"[0-9a-f]{40,64}", fields[i]) for i in (1, 3)
+    ):
         raise GateError(20, "BASE_ERROR: malformed Git pre-push input.")
     _, local, _, old = fields
     if set(local) == {"0"}:
@@ -249,84 +390,65 @@ def push_range(line):
 
 
 def scan(revisions, executable):
-    # Keep native authentication, but prevent config/dotenv/fail-open/logging
-    # settings from changing this gate. Never persist or forward findings.
-    """Run strict ggshield scans and suppress sensitive scanner diagnostics."""
-    env = {
-        k: v for k, v in command_environment().items() if not k.startswith(("GITGUARDIAN_", "GG_"))
-    }
-    for key in ("GITGUARDIAN_API_KEY", "GITGUARDIAN_INSTANCE"):
-        if key in os.environ:
-            env[key] = os.environ[key]
-    env.update(
-        GITGUARDIAN_DONT_LOAD_ENV="1",
-        GITGUARDIAN_EXIT_ZERO="false",
-        GITGUARDIAN_FAIL_ON_SERVER_ERROR="true",
+    """Scan the selected Git history offline without repository suppressions."""
+    env = dict(
+        command_environment(),
         GIT_NO_REPLACE_OBJECTS="1",
         GIT_GRAFT_FILE=os.devnull,
         GIT_TERMINAL_PROMPT="0",
         GCM_INTERACTIVE="Never",
+        GIT_CONFIG_COUNT="1",
+        GIT_CONFIG_KEY_0="advice.graftFileDeprecated",
+        GIT_CONFIG_VALUE_0="false",
         GIT_DIR=git("rev-parse", "--absolute-git-dir"),
         GIT_WORK_TREE=git("rev-parse", "--show-toplevel"),
     )
     with tempfile.TemporaryDirectory(prefix="secret-gate-") as directory:
         version = subprocess.run(
-            [executable, "--version"],
-            check=False,
-            env=env,
-            cwd=directory,
-            capture_output=True,
-            text=True,
-            timeout=30,
+            [executable, "version"], check=False, env=env, cwd=directory,
+            capture_output=True, text=True, timeout=30,
         )
-        match = re.fullmatch(r"ggshield, version (\d+)\.(\d+)\.(\d+)\s*", version.stdout)
-        if version.returncode or not match:
-            raise GateError(21, "UNAVAILABLE: cannot verify the approved ggshield version.")
-        if not (1, 56, 1) <= tuple(map(int, match.groups())) < (2, 0, 0):
-            raise GateError(21, "UNAVAILABLE: ggshield >=1.56.1,<2 is required.")
-        config = Path(directory) / "config.yaml"
-        config.write_text(
-            "version: 2\nexit_zero: false\nsecret:\n  show_secrets: false\n",
-            encoding="utf-8",
-        )
+        if version.returncode or version.stdout.strip() != "8.30.1":
+            raise GateError(21, "UNAVAILABLE: approved Gitleaks 8.30.1 is required.")
+        config = Path(directory) / "rules.toml"
+        config.write_text("[extend]\nuseDefault = true\n", encoding="utf-8")
+        ignore = Path(directory) / ".gitleaksignore"
+        ignore.touch()
         for revision, count in revisions:
             print(f"SCANNING: {count} commit(s), {revision}", flush=True)
-            # Even censored findings can include sensitive source context.
+            log_args = (
+                "--root --full-history --diff-merges=separate --format=medium "
+                "--no-notes --no-color --no-ext-diff --no-show-signature --text "
+                f"--no-textconv --no-renames --src-prefix=a/ --dst-prefix=b/ {revision} --"
+            )
+            # Even redacted findings may include sensitive source context.
             result = subprocess.run(
                 [
-                    executable,
-                    "--no-check-for-updates",
-                    "--config-path",
-                    str(config),
-                    "secret",
-                    "scan",
-                    "commit-range",
-                    "--all-secrets",
-                    revision,
+                    executable, "git", "--config", str(config),
+                    "--gitleaks-ignore-path", str(ignore), "--ignore-gitleaks-allow",
+                    "--redact=100", "--no-banner", "--log-level", "debug",
+                    "--exit-code", "90", "--log-opts", log_args,
+                    directory,
                 ],
-                check=False,
-                env=env,
-                cwd=directory,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=1800,
+                check=False, env=env, cwd=directory,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=1800,
             )
-            if result.returncode == 1:
-                raise GateError(
-                    1,
-                    "FINDINGS: secrets detected; remediate before publication.",
-                )
-            if result.returncode == 3:
-                raise GateError(
-                    3,
-                    "AUTH_FAILED: restore approved native ggshield authentication.",
-                )
+            if result.returncode == 90:
+                raise GateError(1, "FINDINGS: secrets detected; remediate before publication.")
             if result.returncode:
                 raise GateError(
                     4,
                     f"SCAN_ERROR: scanner exit {result.returncode}; publication blocked.",
                 )
-    return 0
+            # Gitleaks 8.30.1 reports a failed Git Wait at debug level and can
+            # still exit zero. Keep the transcript private and require its
+            # clean completion message as well as the absence of errors.
+            if (
+                b"command aborted" in result.stderr
+                or re.search(rb"\b(?:WRN|ERR|FTL|PNC)\b", result.stderr)
+                or b"no leaks found" not in result.stderr
+            ):
+                raise GateError(4, "SCAN_ERROR: scanner reported an error; publication blocked.")
 
 
 def verify_snapshot(args, head, selected):
@@ -338,9 +460,15 @@ def verify_snapshot(args, head, selected):
         )
     if not args.pre_push and not args.all_history and ".." in selected[0]:
         scanned_base = selected[0].split("..", 1)[0]
-        current_base = base_commit(args.base) if args.base else remote_base(args.remote)
+        current_base = (
+            base_commit(args.base)
+            if args.base is not None
+            else remote_base(args.remote)
+        )
         if current_base != scanned_base:
-            raise GateError(4, "SCAN_ERROR: base changed; rerun for the new destination.")
+            raise GateError(
+                4, "SCAN_ERROR: base changed; rerun for the new destination."
+            )
 
 
 def main(argv=None, stream=None):
@@ -369,7 +497,11 @@ def main(argv=None, stream=None):
     args = parser.parse_args(argv)
     try:
         if sys.version_info < MINIMUM_PYTHON:
-            raise GateError(21, "UNAVAILABLE: use supported Python 3.11 or newer.")
+            raise GateError(
+                21,
+                "UNAVAILABLE: use supported Python "
+                f"{MINIMUM_PYTHON[0]}.{MINIMUM_PYTHON[1]} or newer.",
+            )
         if not executable("git"):
             raise GateError(21, "UNAVAILABLE: install Git before running this gate.")
         head = None if args.pre_push else commit("HEAD")
@@ -377,16 +509,20 @@ def main(argv=None, stream=None):
         revisions = [(r, int(git("rev-list", "--count", r, "--"))) for r in selected]
         revisions = [(r, n) for r, n in revisions if n]
         if not revisions:
-            raise GateError(10, "SKIPPED: no outgoing commits; no clean scan is claimed.")
-        scanner = executable("ggshield")
+            raise GateError(
+                10, "SKIPPED: no outgoing commits; no clean scan is claimed."
+            )
+        scanner = executable("gitleaks")
         if not scanner:
             raise GateError(
                 21,
-                "UNAVAILABLE: install approved ggshield; publication blocked.",
+                "UNAVAILABLE: install approved Gitleaks; publication blocked.",
             )
         scan(revisions, scanner)
         verify_snapshot(args, head, selected)
-        print(f"CLEAN: ggshield passed for {sum(n for _, n in revisions)} commit scan(s).")
+        print(
+            f"CLEAN: Gitleaks passed for {sum(n for _, n in revisions)} commit scan(s)."
+        )
         return 0
     except GateError as error:
         print(error.message, file=sys.stderr)

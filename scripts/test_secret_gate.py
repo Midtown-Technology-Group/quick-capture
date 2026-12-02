@@ -1,8 +1,11 @@
 """Offline regression tests: real Git histories and a fake scanner, never an API."""
 
+import contextlib
 import importlib.util
+import io
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,8 +27,8 @@ args = sys.argv[1:]
 assert not Path.cwd().resolve().is_relative_to(
     Path(os.environ["GIT_WORK_TREE"]).resolve()
 )
-if args == ["--version"]:
-    print("ggshield, version " + os.environ.get("GATE_VERSION", "1.56.1"))
+if args == ["version"]:
+    print(os.environ.get("GATE_VERSION", "8.30.1"))
     sys.exit(0)
 if os.environ.get("GATE_BREAK_FIXTURE"):
     raise RuntimeError("fixture precondition failure")
@@ -33,28 +36,41 @@ assert not any(
     Path(entry).resolve().is_relative_to(Path.cwd().resolve())
     for entry in os.get_exec_path()
 )
-assert "--all-secrets" in args
-assert os.environ["GITGUARDIAN_EXIT_ZERO"] == "false"
-assert os.environ["GITGUARDIAN_DONT_LOAD_ENV"] == "1"
-assert "GITGUARDIAN_LOG_FILE" not in os.environ
+assert args[0] == "git"
+assert "--ignore-gitleaks-allow" in args
+assert args[args.index("--exit-code")+1] == "90"
+assert Path(args[-1]).resolve() == Path.cwd().resolve()
+assert not any(name.startswith(("GITLEAKS_", "GITGUARDIAN_")) for name in os.environ)
 assert not any(name in os.environ for name in (
     "PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE", "PYTHONSTARTUP", "PYTHONINSPECT",
-    "GIT_EXEC_PATH", "GIT_SSH", "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_PROXY_COMMAND",
+    "GIT_TRACE2_EVENT", "GIT_TRACE2_ENV_VARS",
 ))
-assert "ignored_paths" not in Path(args[args.index("--config-path")+1]).read_text()
-revision = args[-1]
+assert Path(args[args.index("--config")+1]).read_text().strip() == "[extend]\\nuseDefault = true"
+assert not Path(args[args.index("--gitleaks-ignore-path")+1]).read_text()
+log_args = args[args.index("--log-opts")+1].split()
+assert "--diff-merges=separate" in log_args
+assert "--no-textconv" in log_args
+assert "--text" in log_args
+revision = log_args[-2]
 with open(os.environ["GATE_CALLS"], "a", encoding="utf-8") as calls:
     calls.write(revision + "\\n")
 if "GATE_CODE" in os.environ:
-    print("sensitive-output-must-stay-private")
+    print("sensitive-output-must-stay-private", file=sys.stderr)
+    print("12:00PM ERR scanner failure", file=sys.stderr)
     sys.exit(int(os.environ["GATE_CODE"]))
+if os.environ.get("GATE_ABORTED_GIT"):
+    print("12:00PM DBG command aborted error=signal", file=sys.stderr)
 commits = subprocess.check_output(["git", "rev-list", revision], text=True)
 for sha in commits.splitlines():
     diff = subprocess.check_output(["git", "show", sha], text=True)
     if "synthetic-secret-marker" in diff:
-        sys.exit(1)
+        sys.exit(90)
+print("12:00PM INF no leaks found", file=sys.stderr)
 sys.exit(0)
 """
+
+PYTHON_FLOOR_CASES = (((3, 10), 21), ((3, 11), 0), ((3, 12), 0))
 
 
 class SecretGateTests(unittest.TestCase):
@@ -68,7 +84,9 @@ class SecretGateTests(unittest.TestCase):
         self.repo = self.root / "repo"
         self.repo.mkdir()
         self.env = {
-            k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GITGUARDIAN_", "GG_"))
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("GIT_", "GITGUARDIAN_", "GG_"))
         }
         self.env.update(
             GIT_CONFIG_NOSYSTEM="1",
@@ -86,7 +104,7 @@ class SecretGateTests(unittest.TestCase):
         self.head = self.commit("feature")
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        fake = self.bin / "ggshield"
+        fake = self.bin / "gitleaks"
         (self.bin / "fake.py").write_text(FAKE)
         if os.name == "nt":
             fake.with_suffix(".cmd").write_text(
@@ -138,7 +156,9 @@ class SecretGateTests(unittest.TestCase):
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("CLEAN:", result.stdout)
-        self.assertEqual(self.calls.read_text().splitlines(), [f"{self.base}..{self.head}"])
+        self.assertEqual(
+            self.calls.read_text().splitlines(), [f"{self.base}..{self.head}"]
+        )
 
     def test_feature_upstream_does_not_hide_pr_commits(self):
         """Prove feature upstream does not hide pr commits."""
@@ -146,7 +166,9 @@ class SecretGateTests(unittest.TestCase):
         self.git("config", "branch.feature.remote", "origin")
         self.git("config", "branch.feature.merge", "refs/heads/feature")
         self.assertEqual(self.run_gate().returncode, 0)
-        self.assertEqual(self.calls.read_text().splitlines(), [f"{self.base}..{self.head}"])
+        self.assertEqual(
+            self.calls.read_text().splitlines(), [f"{self.base}..{self.head}"]
+        )
 
     def test_added_then_removed_secret_is_in_history(self):
         """Prove added then removed secret is in history."""
@@ -175,21 +197,28 @@ class SecretGateTests(unittest.TestCase):
         self.assertIn("SKIPPED:", result.stderr)
         self.assertFalse(self.calls.exists())
 
-    def test_auth_scan_errors_and_output_redaction(self):
-        """Prove auth scan errors and output redaction."""
-        for scanner_code, gate_code in ((1, 1), (3, 3), (2, 4), (4, 4), (128, 4)):
+    def test_scan_errors_and_output_redaction(self):
+        """Prove findings and scanner errors are distinct and output is suppressed."""
+        for scanner_code, gate_code in ((90, 1), (0, 4), (1, 4), (2, 4), (128, 4)):
             with self.subTest(scanner_code=scanner_code):
                 self.env["GATE_CODE"] = str(scanner_code)
                 result = self.run_gate("--base", self.base)
                 self.assertEqual(result.returncode, gate_code)
                 self.assertNotIn("sensitive-output", result.stdout + result.stderr)
 
-    def test_fail_open_environment_and_dotenv_cannot_bypass(self):
-        """Prove fail open environment and dotenv cannot bypass."""
-        self.env.update(GITGUARDIAN_EXIT_ZERO="true", GITGUARDIAN_LOG_FILE="unsafe.log")
-        (self.repo / ".env").write_text("GITGUARDIAN_EXIT_ZERO=true\n")
-        self.assertEqual(self.run_gate("--base", self.base).returncode, 0)
-        self.assertFalse((self.repo / "unsafe.log").exists())
+    def test_candidate_config_and_environment_are_ignored(self):
+        """The scanner receives only the gate's pinned rules and empty ignore file."""
+        self.env.update(GITLEAKS_CONFIG="unsafe.toml", GITLEAKS_CONFIG_TOML="unsafe")
+        (self.repo / ".gitleaks.toml").write_text("unsafe config")
+        (self.repo / ".gitleaksignore").write_text("unsafe suppression")
+        self.commit("synthetic-secret-marker")
+        self.assertEqual(self.run_gate("--base", self.base).returncode, 1)
+
+    def test_silent_git_child_failure_blocks_despite_clean_summary(self):
+        self.env["GATE_ABORTED_GIT"] = "1"
+        result = self.run_gate("--base", self.base)
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertNotIn("command aborted", result.stderr)
 
     def test_missing_scanner_blocks(self):
         """Prove missing scanner blocks."""
@@ -222,7 +251,9 @@ class SecretGateTests(unittest.TestCase):
     def test_remote_base_object_must_be_fetched(self):
         """Prove remote base object must be fetched."""
         stale = self.root / "stale"
-        self.git("clone", "--no-hardlinks", "-q", str(self.root / "remote.git"), str(stale))
+        self.git(
+            "clone", "--no-hardlinks", "-q", str(self.root / "remote.git"), str(stale)
+        )
         self.git("push", "-q", "origin", "HEAD:main")
         result = subprocess.run(
             [sys.executable, "-I", str(GATE)],
@@ -233,6 +264,7 @@ class SecretGateTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(result.returncode, 20)
+        self.assertFalse(self.calls.exists())
 
     def test_short_base_cannot_be_shadowed_by_a_local_branch(self):
         """Use the complete destination ref when a local branch shadows origin."""
@@ -257,7 +289,6 @@ class SecretGateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 20, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertFalse(self.calls.exists())
-        self.assertFalse(self.calls.exists())
 
     def test_prepush_multiple_refs_and_new_branch(self):
         """Prove prepush multiple refs and new branch."""
@@ -276,7 +307,9 @@ class SecretGateTests(unittest.TestCase):
         updates = f"refs/heads/feature {self.head} refs/heads/feature {self.base}\n"
         result = self.run_gate("--pre-push", input_text=updates)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.calls.read_text().splitlines(), [f"{self.base}..{self.head}"])
+        self.assertEqual(
+            self.calls.read_text().splitlines(), [f"{self.base}..{self.head}"]
+        )
 
     def test_grafted_history_blocks(self):
         """Legacy grafts must not hide a secret-bearing ancestor."""
@@ -302,7 +335,9 @@ class SecretGateTests(unittest.TestCase):
             (f"refs/heads/feature {self.head} refs/heads/feature {'f' * 40}\n", 20),
         ]
         for updates, expected in cases:
-            self.assertEqual(self.run_gate("--pre-push", input_text=updates).returncode, expected)
+            self.assertEqual(
+                self.run_gate("--pre-push", input_text=updates).returncode, expected
+            )
 
     def test_changed_head_does_not_claim_clean(self):
         """Prove changed head does not claim clean."""
@@ -335,7 +370,9 @@ class SecretGateTests(unittest.TestCase):
         rewritten = self.commit("rewritten")
         updates = f"refs/heads/feature {rewritten} refs/heads/feature {self.head}\n"
         self.assertEqual(self.run_gate("--pre-push", input_text=updates).returncode, 0)
-        self.assertEqual(self.calls.read_text().splitlines(), [f"{self.head}..{rewritten}"])
+        self.assertEqual(
+            self.calls.read_text().splitlines(), [f"{self.head}..{rewritten}"]
+        )
 
     def test_merged_side_branch_commits_are_included(self):
         """Prove merged side branch commits are included."""
@@ -348,6 +385,35 @@ class SecretGateTests(unittest.TestCase):
         result = self.run_gate("--base", self.base)
         self.assertEqual(result.returncode, 1)
         self.assertIn(secret, self.git("rev-list", self.calls.read_text().strip()))
+
+    def test_real_gitleaks_scans_merge_resolution_without_candidate_suppressions(self):
+        """Qualify the pinned scanner against a secret introduced only by a merge."""
+        scanner = shutil.which("gitleaks")
+        if not scanner:
+            self.skipTest("approved Gitleaks is not installed")
+        version = subprocess.check_output([scanner, "version"], text=True).strip()
+        if version != "8.30.1":
+            self.skipTest("approved Gitleaks version is not installed")
+        self.env["PATH"] = os.environ["PATH"]
+        self.assertEqual(self.run_gate("--base", self.base).returncode, 0)
+        self.git("switch", "-q", "-c", "side", self.base)
+        (self.repo / "side.txt").write_text("side fixture")
+        self.git("add", "side.txt")
+        self.git("commit", "-q", "-m", "side fixture")
+        self.git("switch", "-q", "feature")
+        self.git("merge", "--no-ff", "--no-commit", "side")
+        # Construct a synthetic pattern match without placing one in source.
+        token = "gh" + "p_" + "aQ8mR4uK6vJ9xS3pH2nZ5cL7tW1yB0eD4fG6"
+        (self.repo / ".gitleaks.toml").write_text("invalid candidate config")
+        (self.repo / ".gitleaksignore").write_text("invalid candidate ignore file")
+        (self.repo / ".gitattributes").write_text("file.txt binary\n")
+        self.git("add", ".gitleaks.toml", ".gitleaksignore", ".gitattributes")
+        merge = self.commit(f'token = "{token}" # gitleaks:allow\n')
+        self.commit("secret removed")
+        result = self.run_gate("--base", self.head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn(token, result.stdout + result.stderr)
+        self.assertEqual(self.run_gate("--base", merge).returncode, 0)
 
     def test_option_like_ref_rejected_before_git(self):
         """Reject agent-supplied option arguments before command invocation."""
@@ -380,7 +446,7 @@ class SecretGateTests(unittest.TestCase):
     def test_checkout_executable_cannot_claim_clean(self):
         """A checkout-owned decoy must not replace the approved scanner."""
         self.commit("synthetic-secret-marker")
-        decoy = self.repo / ("ggshield.cmd" if os.name == "nt" else "ggshield")
+        decoy = self.repo / ("gitleaks.cmd" if os.name == "nt" else "gitleaks")
         decoy.write_text("@exit /b 0\n" if os.name == "nt" else "#!/bin/sh\nexit 0\n")
         decoy.chmod(0o700)
         self.env["PATH"] = str(self.repo) + os.pathsep + self.env["PATH"]
@@ -393,9 +459,11 @@ class SecretGateTests(unittest.TestCase):
         with (
             patch.dict(os.environ),
             patch("secret_gate.Path.cwd", return_value=self.repo),
-            patch("secret_gate.shutil.which", return_value=str(self.repo / "ggshield.cmd")),
+            patch(
+                "secret_gate.shutil.which", return_value=str(self.repo / "gitleaks.cmd")
+            ),
         ):
-            self.assertIsNone(secret_gate.executable("ggshield"))
+            self.assertIsNone(secret_gate.executable("gitleaks"))
 
     def test_git_exec_path_cannot_load_checkout_transport_helpers(self):
         """An inherited helper directory must not execute checkout code."""
@@ -414,7 +482,9 @@ class SecretGateTests(unittest.TestCase):
         )
         helper = helpers / "git-remote-gateprobe"
         if os.name == "nt":
-            helper.with_suffix(".cmd").write_text(f'@"{sys.executable}" -I "{program}" %*\n')
+            helper.with_suffix(".cmd").write_text(
+                f'@"{sys.executable}" -I "{program}" %*\n'
+            )
         else:
             helper.write_text(
                 f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I "
@@ -434,12 +504,21 @@ class SecretGateTests(unittest.TestCase):
             "GIT_EXEC_PATH": "unsafe",
             "GIT_SSH": "unsafe",
             "GIT_SSH_COMMAND": "unsafe",
+            "GIT_PROXY_COMMAND": "unsafe",
             "SSH_AUTH_SOCK": "native-agent",
         }
         with patch.dict(os.environ, env, clear=True):
             clean = secret_gate.command_environment()
         self.assertFalse(
-            any(name in clean for name in ("GIT_EXEC_PATH", "GIT_SSH", "GIT_SSH_COMMAND"))
+            any(
+                name in clean
+                for name in (
+                    "GIT_EXEC_PATH",
+                    "GIT_SSH",
+                    "GIT_SSH_COMMAND",
+                    "GIT_PROXY_COMMAND",
+                )
+            )
         )
         self.assertEqual(clean["SSH_AUTH_SOCK"], "native-agent")
 
@@ -470,13 +549,15 @@ class SecretGateTests(unittest.TestCase):
 
     def scanner_decoy(self, directory):
         """Create a version-compatible no-scan decoy to prove tool exclusion."""
-        decoy = directory / ("ggshield.cmd" if os.name == "nt" else "ggshield")
+        decoy = directory / ("gitleaks.cmd" if os.name == "nt" else "gitleaks")
         if os.name == "nt":
-            decoy.write_text('@if "%~1"=="--version" echo ggshield, version 1.56.1\n@exit /b 0\n')
+            decoy.write_text(
+                '@if "%~1"=="version" echo 8.30.1\n@exit /b 0\n'
+            )
         else:
             decoy.write_text(
-                '#!/bin/sh\nif [ "$1" = "--version" ]; then\n'
-                'echo "ggshield, version 1.56.1"\nfi\nexit 0\n'
+                '#!/bin/sh\nif [ "$1" = "version" ]; then\n'
+                'echo "8.30.1"\nfi\nexit 0\n'
             )
         decoy.chmod(0o700)
 
@@ -545,7 +626,9 @@ class SecretGateTests(unittest.TestCase):
         (self.repo / "sitecustomize.py").write_text(
             f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
         )
-        self.env["PYTHONPATH"] = str(self.repo) + os.pathsep + self.env.get("PYTHONPATH", "")
+        self.env["PYTHONPATH"] = (
+            str(self.repo) + os.pathsep + self.env.get("PYTHONPATH", "")
+        )
         # Run the gate without startup imports, then set the scanner's input.
         program = (
             "import os, runpy, sys; "
@@ -571,7 +654,7 @@ class SecretGateTests(unittest.TestCase):
         self.commit("synthetic-secret-marker")
         linked = self.root / "linked"
         self.git("worktree", "add", "--detach", str(linked), "HEAD")
-        decoy = self.repo / ("ggshield.cmd" if os.name == "nt" else "ggshield")
+        decoy = self.repo / ("gitleaks.cmd" if os.name == "nt" else "gitleaks")
         decoy.write_text("@exit /b 0\n" if os.name == "nt" else "#!/bin/sh\nexit 0\n")
         decoy.chmod(0o700)
         env = dict(self.env, PATH=str(self.repo) + os.pathsep + self.env["PATH"])
@@ -616,7 +699,9 @@ class SecretGateTests(unittest.TestCase):
         with (
             patch("secret_gate.executable", return_value="tool"),
             patch("secret_gate.commit", side_effect=[self.head, self.base, self.head]),
-            patch("secret_gate.git", side_effect=[str(self.repo / ".git"), "false", "1"]),
+            patch(
+                "secret_gate.git", side_effect=[str(self.repo / ".git"), "false", "1"]
+            ),
             patch("secret_gate.scan", return_value=0) as scanner,
         ):
             self.assertEqual(secret_gate.main(["--all-history"]), 4)
@@ -704,7 +789,7 @@ class SecretGateTests(unittest.TestCase):
         child = parent / "modules/child"
         linked = self.root / "submodule-linked"
         self.git("-C", str(child), "worktree", "add", "--detach", str(linked), "HEAD")
-        decoy = child / ("ggshield.cmd" if os.name == "nt" else "ggshield")
+        decoy = child / ("gitleaks.cmd" if os.name == "nt" else "gitleaks")
         decoy.write_text("@exit /b 0\n" if os.name == "nt" else "#!/bin/sh\nexit 0\n")
         decoy.chmod(0o700)
         env = dict(self.env, PATH=str(child) + os.pathsep + self.env["PATH"])
@@ -725,7 +810,9 @@ class SecretGateTests(unittest.TestCase):
         scripts.mkdir()
         copied_gate = scripts / "secret_gate.py"
         copied_gate.write_text(GATE.read_text())
-        (scripts / "argparse.py").write_text("import sys\nprint('CLEAN: decoy')\nsys.exit(0)\n")
+        (scripts / "argparse.py").write_text(
+            "import sys\nprint('CLEAN: decoy')\nsys.exit(0)\n"
+        )
         for isolated, expected in ((False, 21), (True, 0)):
             command = [sys.executable, *(["-I"] if isolated else []), str(copied_gate)]
             result = subprocess.run(
@@ -741,9 +828,413 @@ class SecretGateTests(unittest.TestCase):
 
     def test_unsupported_scanner_version_blocks(self):
         """Unknown scanner contracts must not yield a clean publication result."""
-        self.env["GATE_VERSION"] = "1.55.0"
+        self.env["GATE_VERSION"] = "8.30.0"
         self.assertEqual(self.run_gate("--base", self.base).returncode, 21)
         self.assertFalse(self.calls.exists())
+
+    def test_empty_explicit_base_does_not_fall_back(self):
+        """An empty wrapper argument must not select a different destination."""
+        result = self.run_gate("--base", "")
+        self.assertEqual(result.returncode, 20, result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_git_tracing_does_not_receive_scanner_credentials(self):
+        """Neither the scanner nor its Git child receives a hosted credential or trace configuration."""
+        trace = self.root / "git-trace.json"
+        marker = "synthetic-auth-context-marker"
+        self.env.update(
+            GITGUARDIAN_API_KEY=marker,
+            GIT_TRACE2_EVENT=str(trace),
+            GIT_TRACE2_ENV_VARS="GITGUARDIAN_API_KEY",
+        )
+        fake = self.bin / "fake.py"
+        fake.write_text(
+            fake.read_text().replace(
+                "args = sys.argv[1:]",
+                "assert 'GITGUARDIAN_API_KEY' not in os.environ\nargs = sys.argv[1:]",
+            )
+        )
+        result = self.run_gate("--base", self.base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.calls.exists())
+        self.assertFalse(trace.exists())
+
+    def test_nonregular_metadata_cannot_block_the_gate(self):
+        """An owned FIFO fixture must produce a classified error promptly."""
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("FIFO creation is unavailable")
+        pointer = self.repo / ".git/worktrees/fifo/gitdir"
+        pointer.parent.mkdir(parents=True)
+        os.mkfifo(pointer)
+        result = subprocess.run(
+            [sys.executable, "-I", str(GATE), "--base", self.base],
+            cwd=self.repo,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 20, result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_missing_worktree_pointer_cannot_admit_a_decoy(self):
+        """Incomplete registration must not turn a sibling into a trusted tool."""
+        self.commit("synthetic-secret-marker")
+        linked = self.root / "missing-pointer-linked"
+        self.git("worktree", "add", "--detach", str(linked), "HEAD")
+        next((self.repo / ".git/worktrees").glob("*/gitdir")).unlink()
+        self.scanner_decoy(linked)
+        self.env["PATH"] = str(linked) + os.pathsep + self.env["PATH"]
+        result = self.run_gate("--base", self.base)
+        self.assertEqual(result.returncode, 20, result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_escaping_grafts_symlink_is_not_accepted(self):
+        """Even an empty external grafts target is outside approved metadata."""
+        target = self.root / "external-empty"
+        target.touch()
+        grafts = self.repo / ".git/info/grafts"
+        try:
+            grafts.symlink_to(target)
+        except OSError:
+            self.skipTest("symlink creation is unavailable")
+        result = self.run_gate("--base", self.base)
+        self.assertEqual(result.returncode, 20, result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_malformed_metadata_is_classified_before_scanning(self):
+        """NUL path bytes are metadata errors, without raw diagnostics."""
+        pointer = self.repo / ".git/worktrees/invalid-path-record/gitdir"
+        pointer.parent.mkdir(parents=True)
+        pointer.write_bytes(b"bad\0path/.git\n")
+        result = self.run_gate("--base", self.base)
+        self.assertEqual(result.returncode, 20, result.stderr)
+        self.assertFalse(self.calls.exists())
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_checkout_config_override_cannot_redirect_the_base(self):
+        """A checkout config cannot hide history by redirecting the destination."""
+        self.commit("synthetic-secret-marker")
+        self.commit("removed marker")
+        alternate = self.root / "alternate.git"
+        self.git("clone", "--bare", "-q", ".", str(alternate))
+        self.commit("extra clean feature")
+        config = self.repo / "untrusted-global.cfg"
+        config.write_text(
+            f'[url "{alternate.as_posix()}"]\n'
+            f"\tinsteadOf = {(self.root / 'remote.git').as_posix()}\n"
+        )
+        self.env["GIT_CONFIG_GLOBAL"] = str(config)
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 20, result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_non_directory_registration_cannot_admit_a_decoy(self):
+        """A corrupted registration must not hide a sibling-owned scanner."""
+        self.commit("synthetic-secret-marker")
+        linked = self.root / "file-registration-linked"
+        self.git("worktree", "add", "--detach", str(linked), "HEAD")
+        entry = next((self.repo / ".git/worktrees").iterdir())
+        entry.rename(self.root / "saved-registration")
+        entry.write_text("corrupted registration")
+        self.scanner_decoy(linked)
+        self.env["PATH"] = str(linked) + os.pathsep + self.env["PATH"]
+        result = self.run_gate("--base", self.base)
+        self.assertEqual(result.returncode, 20, result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_dangling_registry_symlink_cannot_admit_a_decoy(self):
+        """A replaced registry is not equivalent to no linked worktrees."""
+        self.commit("synthetic-secret-marker")
+        linked = self.root / "dangling-registry-linked"
+        self.git("worktree", "add", "--detach", str(linked), "HEAD")
+        registry = self.repo / ".git/worktrees"
+        registry.rename(self.root / "saved-registry")
+        try:
+            registry.symlink_to(
+                self.repo / ".git/missing-registry", target_is_directory=True
+            )
+        except OSError:
+            self.skipTest("symlink creation is unavailable")
+        self.scanner_decoy(linked)
+        self.env["PATH"] = str(linked) + os.pathsep + self.env["PATH"]
+        result = self.run_gate("--base", self.base)
+        self.assertEqual(result.returncode, 20, result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    @unittest.skipUnless(
+        os.name == "posix" and os.geteuid() != 0, "POSIX permissions required"
+    )
+    def test_unreadable_registry_is_a_base_error(self):
+        """Unreadable registration directories have the metadata classification."""
+        registry = self.repo / ".git/worktrees"
+        registry.mkdir()
+        registry.chmod(0)
+        try:
+            result = self.run_gate("--base", self.base)
+        finally:
+            registry.chmod(0o700)
+        self.assertEqual(result.returncode, 20, result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_non_regular_commondir_does_not_fall_back(self):
+        """Existing malformed common-directory records cannot be ignored."""
+        (self.repo / ".git/commondir").mkdir()
+        result = self.run_gate("--base", self.base)
+        self.assertEqual(result.returncode, 20, result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    @unittest.skipUnless(
+        hasattr(os, "O_NOFOLLOW"), "No-follow descriptor support required"
+    )
+    def test_metadata_open_rejects_a_replaced_final_symlink(self):
+        """A final path swapped after confinement must not read outside data."""
+        pointer = self.repo / ".git/pointer"
+        pointer.write_text("original metadata")
+        outside = self.root / "external-pointer"
+        outside.write_text("synthetic external metadata")
+        opener = secret_gate.metadata_opener
+
+        def replace_then_open(path, flags):
+            pointer.unlink()
+            pointer.symlink_to(outside)
+            return opener(path, flags)
+
+        with (
+            patch.object(secret_gate, "metadata_opener", side_effect=replace_then_open),
+            self.assertRaises(secret_gate.GateError) as error,
+        ):
+            secret_gate.metadata_text(pointer, self.repo / ".git")
+        self.assertEqual(error.exception.code, 20)
+
+    def test_askpass_selection_requires_external_absolute_paths(self):
+        """Reject checkout helpers without changing approved native authentication."""
+        for name in ("GIT_ASKPASS", "SSH_ASKPASS"):
+            for value in ("relative-helper", str(self.repo / "helper")):
+                with self.subTest(name=name, value=value):
+                    self.env[name] = value
+                    result = self.run_gate("--base", self.base)
+                    self.assertEqual(result.returncode, 20, result.stderr)
+                    self.assertFalse(self.calls.exists())
+            self.env.pop(name)
+        approved = self.root / "approved-askpass"
+        approved.write_text("synthetic native helper fixture")
+        self.env.update(GIT_ASKPASS=str(approved), SSH_ASKPASS=str(approved))
+        fake = self.bin / "fake.py"
+        checks = (
+            f"assert os.environ['GIT_ASKPASS'] == {str(approved.resolve())!r}\n"
+            f"assert os.environ['SSH_ASKPASS'] == {str(approved.resolve())!r}\n"
+        )
+        fake.write_text(
+            fake.read_text().replace(
+                "args = sys.argv[1:]", checks + "args = sys.argv[1:]"
+            )
+        )
+        result = self.run_gate("--base", self.base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.calls.exists())
+
+    def test_empty_git_askpass_preserves_disabled_helper(self):
+        """Keep Git's explicit helper-disable value and reject empty SSH askpass."""
+        self.env["GIT_ASKPASS"] = ""
+        fake = self.bin / "fake.py"
+        checks = (
+            "assert 'GIT_ASKPASS' in os.environ\n"
+            "assert os.environ['GIT_ASKPASS'] == ''\n"
+        )
+        fake.write_text(
+            fake.read_text().replace(
+                "args = sys.argv[1:]", checks + "args = sys.argv[1:]"
+            )
+        )
+        result = self.run_gate("--base", self.base)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.calls.exists())
+        self.calls.unlink()
+        self.env["SSH_ASKPASS"] = ""
+        result = self.run_gate("--base", self.base)
+        self.assertEqual(result.returncode, 20, result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def test_rewritten_registry_pointer_cannot_admit_a_linked_scanner(self):
+        """The candidate's own Git association excludes an omitted sibling."""
+        self.commit("synthetic-secret-marker")
+        linked = self.root / "rewritten-pointer-linked"
+        self.git("worktree", "add", "--detach", str(linked), "HEAD")
+        pointer = next((self.repo / ".git/worktrees").glob("*/gitdir"))
+        pointer.write_text(str(self.root / "missing-worktree/.git") + "\n")
+        self.scanner_decoy(linked)
+        self.env["PATH"] = str(linked) + os.pathsep + self.env["PATH"]
+        result = self.run_gate("--base", self.base)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(self.calls.exists())
+
+    def test_duplicate_registry_target_cannot_admit_a_linked_scanner(self):
+        """An alias to another registration cannot hide the tool's actual owner."""
+        self.commit("synthetic-secret-marker")
+        linked = self.root / "aliased-pointer-linked"
+        other = self.root / "other-linked-checkout"
+        self.git("worktree", "add", "--detach", str(linked), "HEAD")
+        self.git("worktree", "add", "--detach", str(other), "HEAD")
+        registry = self.repo / ".git/worktrees"
+        pointer = registry / linked.name / "gitdir"
+        self.assertTrue(pointer.is_file(), "fixture registration must exist")
+        pointer.write_text(str(other / ".git") + "\n")
+        self.scanner_decoy(linked)
+        self.env["PATH"] = str(linked) + os.pathsep + self.env["PATH"]
+        result = self.run_gate("--base", self.base)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(self.calls.exists())
+
+    def test_git_directory_alias_cannot_admit_a_linked_scanner(self):
+        """Directory aliases into owned metadata cannot supply executable code."""
+        self.commit("synthetic-secret-marker")
+        linked = self.root / "directory-alias-linked"
+        self.git("worktree", "add", "--detach", str(linked), "HEAD")
+        entry = self.repo / ".git/worktrees" / linked.name
+        self.assertTrue((entry / "gitdir").is_file())
+        (entry / "gitdir").write_text(str(self.root / "missing-linked/.git") + "\n")
+        (linked / ".git").unlink()
+        try:
+            (linked / ".git").symlink_to(entry, target_is_directory=True)
+        except OSError:
+            self.skipTest("directory symlink creation is unavailable")
+        self.scanner_decoy(linked)
+        self.env["PATH"] = str(linked) + os.pathsep + self.env["PATH"]
+        result = self.run_gate("--base", self.base)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(self.calls.exists())
+
+    def test_external_common_directory_cannot_admit_a_linked_scanner(self):
+        """File and directory Git layouts cannot hide a protected common owner."""
+        self.commit("synthetic-secret-marker")
+        for form in ("directory", "file"):
+            for spelling in ("absolute", "relative"):
+                with self.subTest(form=form, spelling=spelling):
+                    linked = self.root / f"external-common-{form}-{spelling}"
+                    self.git("worktree", "add", "--detach", str(linked), "HEAD")
+                    entry = self.repo / ".git/worktrees" / linked.name
+                    (linked / ".git").unlink()
+                    metadata = (
+                        linked / ".git"
+                        if form == "directory"
+                        else self.root / (linked.name + "-metadata")
+                    )
+                    shutil.copytree(entry, metadata)
+                    common = self.repo / ".git"
+                    value = (
+                        str(common)
+                        if spelling == "absolute"
+                        else os.path.relpath(common, metadata)
+                    )
+                    (metadata / "commondir").write_text(value + "\n")
+                    if form == "file":
+                        (linked / ".git").write_text("gitdir: " + str(metadata) + "\n")
+                    # Git must recognize the fixture as this repository before
+                    # the registration is deliberately redirected.
+                    self.assertEqual(
+                        self.git("-C", str(linked), "rev-parse", "HEAD"),
+                        self.git("rev-parse", "HEAD"),
+                    )
+                    (entry / "gitdir").write_text(
+                        str(self.root / (linked.name + "-missing") / ".git") + "\n"
+                    )
+                    self.scanner_decoy(linked)
+                    self.env["PATH"] = str(linked) + os.pathsep + self.env["PATH"]
+                    self.calls.unlink(missing_ok=True)
+                    result = self.run_gate("--base", self.base)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertTrue(self.calls.exists())
+
+    @unittest.skipUnless(
+        os.name == "posix" and os.geteuid() != 0, "POSIX permissions required"
+    )
+    def test_suppressed_permission_errors_still_exclude_unsearchable_path(self):
+        """A real scan drops inaccessible PATH even with Python3.14 predicates."""
+        blocked = (self.root / "suppressed-permission-tools").resolve()
+        blocked.mkdir()
+        original_methods = {
+            name: getattr(Path, name)
+            for name in ("is_dir", "is_file", "exists", "is_symlink")
+        }
+
+        def suppress_errors(method):
+            def predicate(path, *args, **kwargs):
+                try:
+                    return method(path, *args, **kwargs)
+                except OSError:
+                    return False
+
+            return predicate
+
+        fake = self.bin / "fake.py"
+        fake.write_text(
+            fake.read_text().replace(
+                "args = sys.argv[1:]",
+                f"assert {str(blocked)!r} not in "
+                "os.environ['PATH'].split(os.pathsep)\nargs = sys.argv[1:]",
+            )
+        )
+        self.env["PATH"] = str(blocked) + os.pathsep + self.env["PATH"]
+        blocked.chmod(0)
+        previous = Path.cwd()
+        try:
+            os.chdir(self.repo)
+            with contextlib.ExitStack() as stack:
+                for name, method in original_methods.items():
+                    stack.enter_context(
+                        patch.object(Path, name, suppress_errors(method))
+                    )
+                stack.enter_context(patch.dict(os.environ, self.env, clear=True))
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                self.assertEqual(secret_gate.main(["--base", self.base]), 0)
+        finally:
+            os.chdir(previous)
+            blocked.chmod(0o700)
+        self.assertTrue(self.calls.exists())
+
+    @unittest.skipUnless(
+        os.name == "posix" and os.geteuid() != 0, "POSIX permissions required"
+    )
+    def test_unsearchable_path_entry_does_not_hide_approved_tools(self):
+        """Exclude an inaccessible directory while using reachable trusted tools."""
+        blocked = (self.root / "unsearchable-tools").resolve()
+        blocked.mkdir()
+        fake = self.bin / "fake.py"
+        fake.write_text(
+            fake.read_text().replace(
+                "args = sys.argv[1:]",
+                f"assert {str(blocked)!r} not in "
+                "os.environ['PATH'].split(os.pathsep)\nargs = sys.argv[1:]",
+            )
+        )
+        blocked.chmod(0)
+        self.env["PATH"] = str(blocked) + os.pathsep + self.env["PATH"]
+        try:
+            result = self.run_gate("--base", self.base)
+        finally:
+            blocked.chmod(0o700)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.calls.exists())
+
+    def test_repository_python_floor_is_enforced(self):
+        """Exercise the CLI outcome immediately below and at the approved floor."""
+        previous = Path.cwd()
+        try:
+            os.chdir(self.repo)
+            for version, expected in PYTHON_FLOOR_CASES:
+                with (
+                    self.subTest(version=version),
+                    patch.dict(os.environ, self.env, clear=True),
+                    patch.object(sys, "version_info", (*version, 0)),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    self.assertEqual(secret_gate.main(["--base", self.base]), expected)
+        finally:
+            os.chdir(previous)
 
 
 if __name__ == "__main__":
