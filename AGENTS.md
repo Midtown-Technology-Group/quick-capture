@@ -18,5 +18,6 @@ Read the established Logseq operating procedure before touching the user's actua
 
 The local ggshield secret gate (`scripts/secret_gate.py`) was retired on
 2026-12-02 by owner decision (see MTG-Thomas/bifrost-infra#2567); publication
-no longer runs it. Secret protection relies on the remaining server-side checks,
-branch protection and review. Never commit credentials.
+no longer runs it. Secret protection relies on GitHub secret scanning with push
+protection (enabled on this repository as of 2026-12-21), branch protection and
+review. Never commit credentials.
