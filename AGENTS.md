@@ -14,22 +14,10 @@ Preserve existing Logseq block structure, Unicode text, dates, section selection
 
 Read the established Logseq operating procedure before touching the user's actual graph. Avoid logging private note contents or copying them into fixtures. MSI publishing and elevated per-machine installation are distinct release/host operations. A source-only change or isolated writer test does not establish correct writes in the user's live synchronized graph.
 
-## Secret gate before publication
+## Secret protection
 
-Before publishing the current PR branch, commit the complete candidate and run
-`python3 -I scripts/secret_gate.py --base refs/remotes/origin/main` (native Windows: `python -I`). Require exit 0;
-missing tooling/authentication, scan errors and skipped scans block publication.
-Then run the existing repository gates. Repeat after changing outgoing commits.
-Push exactly the scanned HEAD. This PR scan covers the current branch against its
-fetched intended base; other refs, multi-ref pushes and rewritten history require
-`--pre-push` with Git's complete ref-update stream. Stop if any pushed ref is
-uncovered. See [secret scanning](SECRET-SCANNING.md) for base selection, new branches,
-pre-push input and prerequisites. Preserve GitGuardian App, CI and Gitleaks checks.
-
-For a non-default PR target, fetch its destination and pass that exact ref to
-`--base`; the remote default is not a substitute for a release/maintenance base.
-
-The secret gate requires Python 3.11+ and approved ggshield >=1.56.1,<2.
-
-Explicit bases require fully qualified refs such as `refs/remotes/origin/main`
-or full commit SHAs; ambiguous short names block with exit 20.
+The local ggshield secret gate (`scripts/secret_gate.py`) was retired on
+2026-12-02 by owner decision (see MTG-Thomas/bifrost-infra#2567); publication
+no longer runs it. Secret protection relies on GitHub secret scanning with push
+protection (enabled on this repository as of 2026-12-21), branch protection and
+review. Never commit credentials.
