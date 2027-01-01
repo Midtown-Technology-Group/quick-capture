@@ -17,10 +17,21 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class _ConfigLoader(yaml.SafeLoader):
     """Reject ambiguous mappings instead of silently taking the last vault."""
 
+    _MERGE_KEY = object()
+
+    def _resolve_key(self, key: yaml.ScalarNode):
+        # PyYAML consumes merge directives and treats the special '=' key as
+        # a string during flattening. Neither tag has a scalar constructor.
+        if key.tag == "tag:yaml.org,2002:merge":
+            return self._MERGE_KEY
+        if key.tag == "tag:yaml.org,2002:value":
+            return key.value
+        return self.construct_object(key)
+
     def compose_mapping_node(self, anchor):
         # Inspect every mapping before construction flattens any YAML merges.
         node = super().compose_mapping_node(anchor)
-        keys = [key.value for key, _ in node.value if isinstance(key, yaml.ScalarNode)]
+        keys = [self._resolve_key(key) for key, _ in node.value if isinstance(key, yaml.ScalarNode)]
         if len(set(keys)) != len(keys):
             raise ValueError("Duplicate key in configuration")
         return node

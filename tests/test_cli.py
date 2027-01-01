@@ -81,6 +81,22 @@ def test_shared_yaml_can_merge_defaults_and_override_them(shared, tmp_path, sett
     assert load_config().vault_path == tmp_path / "two"
 
 
+@pytest.mark.parametrize(
+    "settings",
+    [
+        'unrelated: {true: first, "true": second}',
+        'flag: &flag yes\nunrelated: {*flag: first, "yes": second}',
+        'unrelated: {<<: {true: first}, yes: override, "<<": literal}',
+        "unrelated: {=: literal}",
+    ],
+)
+def test_distinct_yaml_keys_preserve_capture_destination(shared, tmp_path, settings):
+    shared.write_text(f"vault_path: ~/graph\n{settings}")
+    result = invoke("capture", "synthetic", "--date", DATE)
+    assert result.exit_code == 0, result.output
+    assert list(tmp_path.rglob("*.md")) == [tmp_path / "graph" / NOTE]
+
+
 def test_alias_only_yaml_uses_default_vault(shared, tmp_path):
     shared.write_text("qcapture:\n  aliases: {bob: '@Bob'}")
     result = invoke("q", "bob", "-d", DATE)
@@ -114,6 +130,12 @@ def test_other_shared_settings_allow_explicit_destination(shared, tmp_path, monk
         "vault_path: [private-value]",
         "vault_path: ~/one\nvault_path: ~/two",
         "<<: {vault_path: ~/one, vault_path: ~/two}",
+        "<<: {vault_path: ~/one}\n<<: {vault_path: ~/two}",
+        "vault_path: ~/graph\nunrelated: {true: private-value, yes: second}",
+        "vault_path: ~/graph\nunrelated: {true: private-value, 1: second}",
+        "vault_path: ~/graph\nflag: &flag yes\nunrelated: {*flag: private-value, true: second}",
+        "vault_path: ~/graph\nunrelated: {<<: {0x10: private-value, 16: second}}",
+        'vault_path: ~/graph\nunrelated: {=: private-value, "=": second}',
         "vault_path: ~/graph\nqcapture:\n  aliases: [private-value]",
     ],
 )
