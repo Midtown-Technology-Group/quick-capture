@@ -13,19 +13,17 @@ pip install quick-capture
 ## Usage
 
 ```bash
-# Quick capture with automatic categorization
-qc "Review [[Q2 Proposal]] with @Sarah"
+# Quick note, task, or idea
+qc q "Review [[Q2 Proposal]] with @Sarah"
+qc task "Fix server issue #urgent"
+qc idea "New feature for bifrost"
 
 # Explicit capture types
-qc capture task "Fix server issue #urgent"
-qc capture idea "New feature for [[bifrost]]"
-qc capture note "Learned about Kerberos cloud trust"
-qc capture log "8:00-8:30 Email triage"
+qc capture "Learned about Kerberos cloud trust" --type note
+qc capture "8:00-8:30 Email triage" --type log
 
-# Interactive mode
-qc interactive
-
-# List today's captures
+# Check the destination and list today's captures
+qc config
 qc list
 ```
 
@@ -34,11 +32,23 @@ qc list
 Shares config with `work-context-sync`. Add to `~/.work-context-sync/config.yaml`:
 
 ```yaml
+vault_path: "~/Knowledge"
 qcapture:
   aliases:
     bifrost: "[[projects/bifrost]]"
     sarah: "@Sarah"
 ```
+
+Quick Capture reads `~/.quick-capture/config.yaml` only if the shared file is
+absent. Environment variables take priority over the working directory's `.env`,
+which takes priority over YAML. For example, `VAULT_PATH` overrides `vault_path`.
+With no vault setting, captures go to `~/Knowledge/daily`.
+
+Keep `vault_path` at the top level. If a shared file includes keys beyond
+`vault_path`, `timezone`, and `qcapture`, set the vault explicitly in YAML,
+`.env`, or the environment. This prevents a misspelled vault setting from
+sending a capture to the default graph. Invalid or unreadable YAML stops
+capture before a journal is opened.
 
 ## License
 
