@@ -74,11 +74,17 @@ def test_config_precedence(shared, tmp_path, monkeypatch):
     [
         "defaults: &base {vault_path: ~/one}\n<<: *base\nvault_path: ~/two",
         "defaults: &base {<<: {vault_path: ~/one}, vault_path: ~/two}\n<<: *base",
+        "base: &base {&key vault_path: ~/one}\nchild: &child {<<: *base, *key: ~/two}\n<<: *child",
+        "base: &base {&key vault_path: ~/one}\n<<: [{*key: ~/two}, *base]",
+        "base: &base {vault_path: ~/two}\n<<: [*base, {<<: *base, vault_path: ~/one}]",
     ],
 )
 def test_shared_yaml_can_merge_defaults_and_override_them(shared, tmp_path, settings):
     shared.write_text(settings)
     assert load_config().vault_path == tmp_path / "two"
+    result = invoke("capture", "synthetic", "--date", DATE)
+    assert result.exit_code == 0, result.output
+    assert list(tmp_path.rglob("*.md")) == [tmp_path / "two" / NOTE]
 
 
 @pytest.mark.parametrize(
@@ -88,6 +94,7 @@ def test_shared_yaml_can_merge_defaults_and_override_them(shared, tmp_path, sett
         'flag: &flag yes\nunrelated: {*flag: first, "yes": second}',
         'unrelated: {<<: {true: first}, yes: override, "<<": literal}',
         "unrelated: {=: literal}",
+        "unrelated: {!!str {=: flag}: first, true: second}",
     ],
 )
 def test_distinct_yaml_keys_preserve_capture_destination(shared, tmp_path, settings):
@@ -129,8 +136,15 @@ def test_other_shared_settings_allow_explicit_destination(shared, tmp_path, monk
         "vault_path: '  '",
         "vault_path: [private-value]",
         "vault_path: ~/one\nvault_path: ~/two",
+        "vault_path: ~/one\n!!str {=: vault_path}: ~/two",
+        "<<: {vault_path: ~/one, !!str {=: vault_path}: ~/two}",
         "<<: {vault_path: ~/one, vault_path: ~/two}",
         "<<: {vault_path: ~/one}\n<<: {vault_path: ~/two}",
+        "<<: {vault_path: !unknown private-value}\nvault_path: ~/two",
+        "<<: [{vault_path: ~/one}, private-value]",
+        "<<: !unknown [{vault_path: ~/one}]",
+        "vault_path: ~/graph\nunrelated: &loop {<<: *loop}",
+        "vault_path: ~/graph\nunrelated: &loop [{<<: *loop}]",
         "vault_path: ~/graph\nunrelated: {true: private-value, yes: second}",
         "vault_path: ~/graph\nunrelated: {true: private-value, 1: second}",
         "vault_path: ~/graph\nflag: &flag yes\nunrelated: {*flag: private-value, true: second}",

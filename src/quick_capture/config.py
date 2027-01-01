@@ -19,21 +19,46 @@ class _ConfigLoader(yaml.SafeLoader):
 
     _MERGE_KEY = object()
 
-    def _resolve_key(self, key: yaml.ScalarNode):
+    def _resolve_key(self, key: yaml.Node):
         # PyYAML consumes merge directives and treats the special '=' key as
         # a string during flattening. Neither tag has a scalar constructor.
         if key.tag == "tag:yaml.org,2002:merge":
             return self._MERGE_KEY
         if key.tag == "tag:yaml.org,2002:value":
-            return key.value
+            return self.construct_scalar(key)
         return self.construct_object(key)
 
+    def _merge_defaults(self, node, merge):
+        # Earlier mappings in a merge sequence win. Compare resolved keys here
+        # because PyYAML can discard an override when aliases share a key node.
+        if merge.end_mark is None:
+            raise ValueError("Recursive YAML merge")
+        sources = merge.value if isinstance(merge, yaml.SequenceNode) else [merge]
+        defaults = {}
+        for source in sources:
+            if (
+                not isinstance(source, yaml.MappingNode)
+                or source is node
+                or source.end_mark is None
+            ):
+                raise ValueError("Expected a complete mapping for YAML merge")
+            for key, value in source.value:
+                defaults.setdefault(self._resolve_key(key), (key, value))
+        self.construct_object(merge)  # Validate even values hidden by overrides.
+        return defaults
+
     def compose_mapping_node(self, anchor):
-        # Inspect every mapping before construction flattens any YAML merges.
         node = super().compose_mapping_node(anchor)
-        keys = [self._resolve_key(key) for key, _ in node.value if isinstance(key, yaml.ScalarNode)]
-        if len(set(keys)) != len(keys):
-            raise ValueError("Duplicate key in configuration")
+        explicit = {}
+        for key, value in node.value:
+            resolved = self._resolve_key(key)
+            if resolved in explicit:
+                raise ValueError("Duplicate key in configuration")
+            explicit[resolved] = (key, value)
+
+        if self._MERGE_KEY in explicit:
+            _, merge = explicit.pop(self._MERGE_KEY)
+            node.value = list((self._merge_defaults(node, merge) | explicit).values())
         return node
 
 
