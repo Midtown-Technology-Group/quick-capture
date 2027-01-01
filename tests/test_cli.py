@@ -1,3 +1,6 @@
+import os
+import subprocess
+import sys
 from importlib.metadata import requires
 
 import pytest
@@ -66,8 +69,15 @@ def test_config_precedence(shared, tmp_path, monkeypatch):
     assert len(list(tmp_path.rglob("*.md"))) == 1
 
 
-def test_shared_yaml_can_merge_defaults_and_override_them(shared, tmp_path):
-    shared.write_text("defaults: &base {vault_path: ~/one}\n<<: *base\nvault_path: ~/two")
+@pytest.mark.parametrize(
+    "settings",
+    [
+        "defaults: &base {vault_path: ~/one}\n<<: *base\nvault_path: ~/two",
+        "defaults: &base {<<: {vault_path: ~/one}, vault_path: ~/two}\n<<: *base",
+    ],
+)
+def test_shared_yaml_can_merge_defaults_and_override_them(shared, tmp_path, settings):
+    shared.write_text(settings)
     assert load_config().vault_path == tmp_path / "two"
 
 
@@ -103,6 +113,7 @@ def test_other_shared_settings_allow_explicit_destination(shared, tmp_path, monk
         "vault_path: '  '",
         "vault_path: [private-value]",
         "vault_path: ~/one\nvault_path: ~/two",
+        "<<: {vault_path: ~/one, vault_path: ~/two}",
         "vault_path: ~/graph\nqcapture:\n  aliases: [private-value]",
     ],
 )
@@ -124,6 +135,29 @@ def test_unreadable_config_does_not_fall_back(shared, tmp_path):
     assert result.exit_code == 1
     assert "configuration" in result.output.lower()
     assert set(tmp_path.iterdir()) == {shared.parent, local.parent}
+
+
+def test_dangling_shared_directory_link_does_not_fall_back(tmp_path):
+    shared_dir = tmp_path / ".work-context-sync"
+    shared_dir.symlink_to(tmp_path / "missing", target_is_directory=True)
+    local = tmp_path / ".quick-capture" / "config.yaml"
+    local.parent.mkdir()
+    local.write_text("vault_path: ~/local")
+    result = invoke("q", "synthetic", "-d", DATE)
+    assert result.exit_code == 1
+    assert set(tmp_path.iterdir()) == {shared_dir, local.parent}
+
+
+@pytest.mark.parametrize("override", ["VAULT_PATH", 'VAULT_PATH="private-value'])
+def test_invalid_dotenv_does_not_fall_back(shared, tmp_path, override):
+    shared.write_text("vault_path: ~/graph")
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(override)
+    result = invoke("q", "synthetic", "-d", DATE)
+    assert result.exit_code == 1
+    assert "configuration" in result.output.lower()
+    assert "private-value" not in result.output
+    assert set(tmp_path.iterdir()) == {shared.parent, dotenv}
 
 
 def test_empty_environment_override_never_writes_to_cwd(shared, tmp_path, monkeypatch):
@@ -158,6 +192,20 @@ def test_capture_and_list_preserve_literal_rich_syntax(tmp_path):
     listed = invoke("list", "--date", DATE)
     assert listed.exit_code == 0
     assert content in listed.output
+
+
+def test_legacy_stdout_encoding_does_not_report_failure_after_write(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-m", "quick_capture", "idea", "keep [/b]", "-d", DATE],
+        env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+        capture_output=True,
+    )
+    text = (tmp_path / "Knowledge" / NOTE).read_text(encoding="utf-8")
+    assert text.count("keep [/b]") == 1
+    assert "💡" in text
+    assert result.returncode == 0, result.stderr
+    assert b"Capture Success" in result.stdout
+    assert b"keep [/b]" in result.stdout
 
 
 def test_literal_config_path_alias_and_section(shared, tmp_path):

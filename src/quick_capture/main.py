@@ -113,21 +113,20 @@ def capture(
         rprint(Text.assemble(("Error: ", "red"), f"Failed to capture: {e}"))
         raise typer.Exit(1) from e
 
-    rprint(
-        Panel(
-            Text.assemble(
-                ("✓", "bold green"),
-                " Captured to ",
-                (str(note_path), "cyan"),
-                ("\nSection: ", "dim"),
-                (section, "yellow"),
-                ("\nEntry: ", "dim"),
-                entry,
-            ),
-            title="Capture Success",
-            border_style="green",
-        )
+    receipt = Text.assemble(
+        ("✓", "bold green"),
+        " Captured to ",
+        (str(note_path), "cyan"),
+        ("\nSection: ", "dim"),
+        (section, "yellow"),
+        ("\nEntry: ", "dim"),
+        entry,
     )
+    try:
+        rprint(Panel(receipt, title="Capture Success", border_style="green"))
+    except UnicodeEncodeError:
+        # The journal is already saved. Legacy consoles may reject even the check mark.
+        typer.echo("Capture Success\n" + receipt.plain.encode("ascii", "backslashreplace").decode())
 
 
 @app.command(name="q")
@@ -163,7 +162,7 @@ def task(
 
     Examples:
         qc task "Fix server issue #urgent"
-        qc task "Review proposal with @Sarah"
+        qc task "Review proposal with Sarah"
     """
     capture(content, type="task", section=None, date=date)
 

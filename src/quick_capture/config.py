@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 import yaml
+from dotenv.parser import parse_stream
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -16,24 +17,50 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class _ConfigLoader(yaml.SafeLoader):
     """Reject ambiguous mappings instead of silently taking the last vault."""
 
-    def construct_mapping(self, node, deep=False):
-        # Check explicit keys before PyYAML expands legitimate merge overrides.
+    def compose_mapping_node(self, anchor):
+        # Inspect every mapping before construction flattens any YAML merges.
+        node = super().compose_mapping_node(anchor)
         keys = [key.value for key, _ in node.value if isinstance(key, yaml.ScalarNode)]
         if len(set(keys)) != len(keys):
             raise ValueError("Duplicate key in configuration")
-        return super().construct_mapping(node, deep=deep)
+        return node
+
+
+def _config_exists(path: Path) -> bool:
+    """Distinguish an absent file from an unusable file or broken link."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        if path.parent.is_symlink() and not path.parent.is_dir():
+            raise
+        return False
+    if not path.is_file():
+        raise ValueError(f"Expected a regular configuration file at {path}")
+    return True
+
+
+def _check_dotenv(source) -> None:
+    """Catch overrides that python-dotenv would silently drop before validation."""
+    files = source.env_file
+    if isinstance(files, (str, Path)):
+        files = [files]
+    for name in files or ():
+        path = Path(name).expanduser()
+        if not _config_exists(path):
+            continue
+        with path.open(encoding=source.env_file_encoding or "utf-8") as stream:
+            for binding in parse_stream(stream):
+                key = (binding.key or "").lower()
+                if binding.error or (key in AppConfig.model_fields and binding.value is None):
+                    raise ValueError(f"Invalid setting in {path} at line {binding.original.line}")
 
 
 def _yaml_settings() -> dict:
     """Use the standalone file only when there is no shared file."""
     for directory in (".work-context-sync", ".quick-capture"):
         path = Path.home() / directory / "config.yaml"
-        try:
-            path.lstat()
-        except FileNotFoundError:
+        if not _config_exists(path):
             continue
-        if not path.is_file():
-            raise ValueError(f"Expected a regular configuration file at {path}")
         with path.open(encoding="utf-8") as stream:
             settings = yaml.load(stream, Loader=_ConfigLoader)
         if not isinstance(settings, dict) or not settings:
@@ -88,6 +115,7 @@ class AppConfig(BaseSettings):
         cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
     ):
         """Retain the standard settings precedence above YAML and model defaults."""
+        _check_dotenv(dotenv_settings)
         return init_settings, env_settings, dotenv_settings, file_secret_settings, _yaml_settings
 
     @field_validator("vault_path", mode="before")

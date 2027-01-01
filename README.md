@@ -14,7 +14,7 @@ pip install quick-capture
 
 ```bash
 # Quick note, task, or idea
-qc q "Review [[Q2 Proposal]] with @Sarah"
+qc q "Review [[Q2 Proposal]] with Sarah"
 qc task "Fix server issue #urgent"
 qc idea "New feature for bifrost"
 
@@ -47,8 +47,8 @@ With no vault setting, captures go to `~/Knowledge/daily`.
 Keep `vault_path` at the top level. If a shared file includes keys beyond
 `vault_path`, `timezone`, and `qcapture`, set the vault explicitly in YAML,
 `.env`, or the environment. This prevents a misspelled vault setting from
-sending a capture to the default graph. Invalid or unreadable YAML stops
-capture before a journal is opened.
+sending a capture to the default graph. Invalid or unreadable YAML, malformed
+`.env` entries, and blank vault paths stop capture before a journal is opened.
 
 ## License
 
